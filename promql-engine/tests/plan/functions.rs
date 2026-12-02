@@ -264,6 +264,9 @@ fn scalar_of_a_vector() {
 /// label_replace rebuilds the labels struct with its kernel in the
 /// destination's slot. The store hears `func=label_replace` and no `by`:
 /// the `by (region)` above names a label only the call creates.
+/// MergeSeriesWithSameLabelset sits between the call and the grouping, and
+/// passes its one input partition's block order up, so the aggregation
+/// still streams on the block prefix.
 #[test]
 fn label_replace_under_a_grouping() {
     let case = Case::new(RANGE, &[r#"temperature{city="oslo"} 0"#]);
@@ -272,6 +275,38 @@ fn label_replace_under_a_grouping() {
     assert_snapshot!(
         "label_replace_under_a_grouping_physical",
         case.physical(query),
+        query
+    );
+}
+
+/// Four store partitions meet under MergeSeriesWithSameLabelset, which needs
+/// every row of a label set at once. The node keeps its input's order, so
+/// DataFusion merges on the block prefix rather than coalescing, and the
+/// aggregation above still streams on it.
+#[test]
+fn label_replace_over_four_partitions() {
+    let case = Case::new(RANGE, &[r#"x{pod="a"} 1+1x19"#, r#"x{pod="b"} 2+3x19"#])
+        .chunked(150_000)
+        .partitions(4);
+    let query = r#"sum by (node) (label_replace(x, "node", "$1", "pod", "(.*)"))"#;
+    assert_snapshot!(
+        "label_replace_over_four_partitions_physical",
+        case.physical(query),
+        query
+    );
+}
+
+/// abs drops `__name__`, which upstream still compares at label_replace, so
+/// the call's check is left to the root and no MergeSeriesWithSameLabelset
+/// is planned.
+#[test]
+fn label_replace_over_a_name_dropping_function() {
+    let case = Case::new(RANGE, &[r#"temperature{city="oslo"} 0"#]);
+    let query =
+        r#"sum by (region) (label_replace(abs(temperature), "region", "$1", "city", "(.*)"))"#;
+    assert_snapshot!(
+        "label_replace_over_a_name_dropping_function",
+        case.plan(query),
         query
     );
 }

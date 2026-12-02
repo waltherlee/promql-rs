@@ -658,6 +658,11 @@ fn high_card_query_cases() -> Vec<BenchCase> {
         ("sum by (k)(rate(a_X[5m]))", 30),
         ("a_X - b_X", 1),
         ("a_X - b_X", 30),
+        ("label_replace(a_X, 'l2', '$1', 'k', '(.*)')", 30),
+        (
+            "sum by (k)(label_replace(a_X, 'l2', '$1', 'k', '(.*)'))",
+            30,
+        ),
     ];
     let mut out = Vec::with_capacity(raw.len() * 3);
     for &(expr, steps) in raw {

@@ -43,6 +43,7 @@ mod matcher;
 pub mod math; // benches/kernels.rs
 pub(crate) mod matrix;
 pub(crate) mod memory;
+mod merge_labelset;
 pub(crate) mod params;
 pub(crate) mod plan;
 pub mod range; // benches/kernels.rs

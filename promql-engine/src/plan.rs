@@ -439,6 +439,31 @@ fn grid_of(query: &RangeQuery) -> Params {
 struct Planned {
     plan: LogicalPlan,
     label_names: Vec<String>,
+    /// Some row may have lost a `__name__` that upstream, under delayed
+    /// name removal, still carries as `DropName` until the root. Two rows
+    /// equal here can then differ upstream by that name, so a check that
+    /// upstream runs mid-evaluation would answer an error upstream does not.
+    name_dropped: bool,
+}
+
+impl Planned {
+    /// One unlabelled series, which has no name to lose.
+    fn unlabelled(plan: LogicalPlan) -> Self {
+        Self {
+            plan,
+            label_names: Vec::new(),
+            name_dropped: false,
+        }
+    }
+}
+
+fn has_name(label_names: &[String]) -> bool {
+    label_names.iter().any(|n| n == METRIC_NAME)
+}
+
+/// Whether a node from `before` to `after` labels dropped `__name__`.
+fn drops_name(before: &[String], after: &[String]) -> bool {
+    has_name(before) && !has_name(after)
 }
 
 struct Planner<'a> {
@@ -530,10 +555,9 @@ impl Planner<'_> {
                 // A number is a scalar, and a scalar is one unlabelled
                 // series over the grid, as `time()` is. A sign over a
                 // number is a scalar-typed unary, which `unary` folds.
-                Expr::NumberLiteral(_) => Ok(Planned {
-                    plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
-                    label_names: Vec::new(),
-                }),
+                Expr::NumberLiteral(_) => Ok(Planned::unlabelled(
+                    self.scalar_series(|ts| scalar::fold(expr, ts))?,
+                )),
                 other => Err(EngineError::Unsupported(describe(other))),
             }
         })
@@ -607,22 +631,28 @@ impl Planner<'_> {
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         let hints = self.hints(&params, None, above);
-        let (builder, label_names) = self.scan(vs, hints).await?;
+        let (builder, scanned) = self.scan(vs, hints).await?;
+        let had_name = has_name(&scanned);
         let eval =
             SeriesEval::try_new(builder.build()?, Kernel::Selector(pick), params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
         let (labels_expr, label_names) = match pick {
-            selector::Pick::Value => (col(LABELS), label_names),
+            selector::Pick::Value => (col(LABELS), scanned),
             // `funcTimestamp` emits with `DropName`. Above the grouping,
             // as the range functions drop it: below, two series differing
             // only in their name would fold into one group.
             selector::Pick::Timestamp => {
-                let (expr, names) = labels::keep(&label_names, |n| n != METRIC_NAME);
+                let (expr, names) = labels::keep(&scanned, |n| n != METRIC_NAME);
                 (expr.alias(LABELS), names)
             }
         };
         let plan = builder.project(canonical(labels_expr))?.build()?;
-        Ok(Planned { plan, label_names })
+        let name_dropped = had_name && !has_name(&label_names);
+        Ok(Planned {
+            plan,
+            label_names,
+            name_dropped,
+        })
     }
 
     /// `timestamp(v)`, which upstream evaluates two ways (the `Call` arm
@@ -662,10 +692,9 @@ impl Planner<'_> {
         crate::function::check_call(call)?;
         let name = call.func.name.as_str();
         if name == "vector" {
-            return Ok(Planned {
-                plan: self.scalar_series(|ts| scalar::fold(&call.args[0], ts))?,
-                label_names: Vec::new(),
-            });
+            return Ok(Planned::unlabelled(
+                self.scalar_series(|ts| scalar::fold(&call.args[0], ts))?,
+            ));
         }
         if name == "absent" {
             // `absent` reads which series exist, not their labels, so no
@@ -692,10 +721,9 @@ impl Planner<'_> {
         let returns_scalar =
             crate::function::signature(name).is_some_and(|s| s.return_type == ValueType::Scalar);
         if returns_scalar {
-            return Ok(Planned {
-                plan: self.scalar_series(|ts| scalar::call(call, ts))?,
-                label_names: Vec::new(),
-            });
+            return Ok(Planned::unlabelled(
+                self.scalar_series(|ts| scalar::call(call, ts))?,
+            ));
         }
         if name == "timestamp" {
             return self.timestamp(call, above).await;
@@ -747,10 +775,7 @@ impl Planner<'_> {
                 col(SAMPLES),
             ))?
             .build()?;
-        Ok(Planned {
-            plan,
-            label_names: Vec::new(),
-        })
+        Ok(Planned::unlabelled(plan))
     }
 
     /// `absent(v)` and `absent_over_time(x[5m])`: the one series over the
@@ -781,7 +806,12 @@ impl Planner<'_> {
             )?
             .project(whole_grid(labels_expr.alias(LABELS), col(SAMPLES)))?
             .build()?;
-        Ok(Planned { plan, label_names })
+        // The labels are read off the argument expression, not a series.
+        Ok(Planned {
+            plan,
+            label_names,
+            name_dropped: false,
+        })
     }
 
     /// A function applied to one sample at a time: `abs(x)` and its
@@ -817,14 +847,12 @@ impl Planner<'_> {
             // both truncate toward zero, so the one kernel serves both
             // forms. Only that family reaches here without a vector:
             // `check_call` has held every other call to its arity.
-            None => Planned {
-                plan: self.scalar_series(|ts| Ok(scalar::time(ts)))?,
-                label_names: Vec::new(),
-            },
+            None => Planned::unlabelled(self.scalar_series(|ts| Ok(scalar::time(ts)))?),
         };
         let (labels_expr, label_names) = labels::keep(&input.label_names, |n| {
             !func.drops_metric_name() || n != METRIC_NAME
         });
+        let name_dropped = input.name_dropped || drops_name(&input.label_names, &label_names);
         // A name of its own for what this function reads. Without it the
         // projection below can be merged into the one under it, and the
         // merged node would hold both the input's qualified `labels` and
@@ -846,7 +874,11 @@ impl Planner<'_> {
                 col(BLOCK_END),
             ])?
             .build()?;
-        Ok(Planned { plan, label_names })
+        Ok(Planned {
+            plan,
+            label_names,
+            name_dropped,
+        })
     }
 
     /// `label_replace` and `label_join`: upstream's `evalLabelReplace`
@@ -940,11 +972,8 @@ impl Planner<'_> {
                 })
                 .collect(),
         );
-        // Upstream's `mergeSeriesWithSameLabelset` runs here and errors on
-        // a collision with shared timestamps; this engine defers it to
-        // `labelset::finalize`, so `count` above a collision counts both.
         let stage = self.stage(name);
-        let plan = LogicalPlanBuilder::from(input.plan)
+        let projected = LogicalPlanBuilder::from(input.plan)
             .alias(stage)?
             .project(vec![
                 labels_expr.alias(LABELS),
@@ -953,7 +982,21 @@ impl Planner<'_> {
                 col(BLOCK_END),
             ])?
             .build()?;
-        Ok(Planned { plan, label_names })
+        // Upstream's `mergeSeriesWithSameLabelset` is not gated by delayed
+        // name removal: an aggregation above must not see the collision.
+        // Where a name upstream still compares is gone, the check would
+        // reject what upstream answers, so it is left to the root, which
+        // sees what upstream sees but only above any aggregation.
+        let plan = if input.name_dropped {
+            projected
+        } else {
+            crate::merge_labelset::MergeSeriesWithSameLabelset::into_plan(projected)?
+        };
+        Ok(Planned {
+            plan,
+            label_names,
+            name_dropped: input.name_dropped,
+        })
     }
 
     /// `-x` and `+x`: upstream's `UnaryExpr` arm of `eval`
@@ -970,10 +1013,9 @@ impl Planner<'_> {
         above: Above<'_>,
     ) -> Result<Planned, EngineError> {
         if value_type(&u.expr) == ValueType::Scalar {
-            return Ok(Planned {
-                plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
-                label_names: Vec::new(),
-            });
+            return Ok(Planned::unlabelled(
+                self.scalar_series(|ts| scalar::fold(expr, ts))?,
+            ));
         }
         match u.op {
             ItemType::Add => self.expr(&u.expr, above).await,
@@ -990,6 +1032,7 @@ impl Planner<'_> {
     fn negate(&mut self, input: Planned) -> Result<Planned, EngineError> {
         let func = elementwise::Func::Neg;
         let (labels_expr, label_names) = labels::keep(&input.label_names, |n| n != METRIC_NAME);
+        let name_dropped = input.name_dropped || drops_name(&input.label_names, &label_names);
         // Named for the reason `elementwise` names its stage.
         let stage = self.stage(func.as_str());
         let plan = LogicalPlanBuilder::from(input.plan)
@@ -1001,7 +1044,11 @@ impl Planner<'_> {
                 col(BLOCK_END),
             ])?
             .build()?;
-        Ok(Planned { plan, label_names })
+        Ok(Planned {
+            plan,
+            label_names,
+            name_dropped,
+        })
     }
 
     /// One binary operator, sent to the shape its operand types call
@@ -1023,10 +1070,9 @@ impl Planner<'_> {
             }
             // Two scalars are a value per step and nothing else, which
             // is the table [`Planner::scalar_series`] already builds.
-            _ => Ok(Planned {
-                plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
-                label_names: Vec::new(),
-            }),
+            _ => Ok(Planned::unlabelled(
+                self.scalar_series(|ts| scalar::fold(expr, ts))?,
+            )),
         }
     }
 
@@ -1055,6 +1101,7 @@ impl Planner<'_> {
         let (labels_expr, label_names) = labels::keep(&input.label_names, |n| {
             !op.drops_metric_name(return_bool) || n != METRIC_NAME
         });
+        let name_dropped = input.name_dropped || drops_name(&input.label_names, &label_names);
         // The scalar goes in the slot that says which side it was on;
         // see `elementwise::Func::bind`.
         let (a, b) = if swap {
@@ -1079,7 +1126,11 @@ impl Planner<'_> {
                 col(BLOCK_END),
             ])?
             .build()?;
-        Ok(Planned { plan, label_names })
+        Ok(Planned {
+            plan,
+            label_names,
+            name_dropped,
+        })
     }
 
     /// Two vectors, matched on the signature the modifiers name.
@@ -1122,6 +1173,11 @@ impl Planner<'_> {
                 .collect(),
         };
 
+        // The pairing builds each result's labels from either side, so a
+        // name either side lost, or this operator drops, may be missing.
+        let name_dropped = lhs.name_dropped
+            || rhs.name_dropped
+            || (op.drops_metric_name(return_bool) && has_name(&names));
         let left = self.operand(lhs, &names, false)?;
         let right = self.operand(rhs, &names, true)?;
         let plan = LogicalPlanBuilder::from(left)
@@ -1164,6 +1220,7 @@ impl Planner<'_> {
         Ok(Planned {
             plan,
             label_names: names,
+            name_dropped,
         })
     }
 
@@ -1253,6 +1310,7 @@ impl Planner<'_> {
         Ok(Planned {
             plan,
             label_names: input.label_names,
+            name_dropped: input.name_dropped,
         })
     }
 
@@ -1375,13 +1433,18 @@ impl Planner<'_> {
             return Ok(Planned {
                 plan: builder.project(canonical(col(LABELS)))?.build()?,
                 label_names: input_names,
+                name_dropped: false,
             });
         }
         let (labels_expr, label_names) = labels::keep(&input_names, |n| n != METRIC_NAME);
         let plan = builder
             .project(canonical(labels_expr.alias(LABELS)))?
             .build()?;
-        Ok(Planned { plan, label_names })
+        Ok(Planned {
+            plan,
+            name_dropped: has_name(&input_names),
+            label_names,
+        })
     }
 
     /// A range selector as the whole of an instant query: upstream's
@@ -1434,7 +1497,11 @@ impl Planner<'_> {
                 col(BLOCK_END),
             ])?
             .build()?;
-        Ok(Planned { plan, label_names })
+        Ok(Planned {
+            plan,
+            label_names,
+            name_dropped: false,
+        })
     }
 
     async fn aggregate(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
@@ -1482,9 +1549,16 @@ impl Planner<'_> {
             )?
             .project(canonical(labels::regroup(&keys).alias(LABELS)))?
             .build()?;
+        // Upstream's group keeps `DropName` if any member had it, and only
+        // `by (__name__)` keeps the name it would compare; `without` always
+        // removes it.
+        let name_dropped = input.name_dropped
+            && !agg.without
+            && agg.grouping.iter().any(|label| label == METRIC_NAME);
         Ok(Planned {
             plan,
             label_names: keys,
+            name_dropped,
         })
     }
 }

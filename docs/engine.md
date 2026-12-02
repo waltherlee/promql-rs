@@ -201,7 +201,8 @@ For ordinary block-local input this is
 **O(live groups × steps per block)** rather than each group over the whole query
 grid. Native DataFusion batching and spill can retain groups from several blocks;
 this is not a guarantee of exactly one block of upper state. Result collection
-still holds the full answer. These are state bounds, not a claim that arbitrary
+still holds the full answer, and so does `MergeSeriesWithSameLabelsetExec`
+for its input (see below). These are state bounds, not a claim that arbitrary
 source batches, block grids or final answers have a universal byte limit.
 
 Labels are copied once when an identity opens and an output consumer needs
@@ -244,6 +245,17 @@ key with `block_start`, and order-preserving exchange lets the final aggregate
 stream on the block prefix. DataFusion enforces these native requirements.
 Raw chunks must not be shuffled just to satisfy session target parallelism.
 
+`label_replace` and `label_join` end in `MergeSeriesWithSameLabelsetExec`,
+upstream's `mergeSeriesWithSameLabelset`. Unlike the name-dropping checks it
+runs below any enclosing aggregation, so it is a pipeline breaker: it requires
+`SinglePartition`, holds its whole input under a reservation, and emits
+only once the check passes. A label hash per row clears the usual case
+without ordering rows. It keeps its input's order, so several source
+partitions meet in an order-preserving merge on `block_start` and an
+aggregation above still streams on the block prefix. The planner omits the node
+where a name-dropping node below removed `__name__` that upstream still
+compares there; such collisions surface at the root.
+
 The engine keeps `repartition_aggregations` on and
 `subset_repartition_threshold = 1` for upper aggregation tuning. Round-robin
 and file-scan repartitioning stay off: a raw-row or byte-range split can cut
@@ -259,7 +271,8 @@ Results leave the evaluator block by block; partitions can finish in any
 order. An identity seen in many blocks leaves as one Arrow row per block, each
 holding ascending evaluated steps. Collection validates the result schema,
 drops empty rows and rejects equal output labels at the same evaluation
-timestamp, then sorts by Prometheus's `labels.Compare` and block order without
+timestamp (the one check inside the plan is `label_replace`'s and
+`label_join`'s, above), then sorts by Prometheus's `labels.Compare` and block order without
 copying samples. DataFusion's struct label order is not that comparator:
 missing labels are `""`, which can reverse sparse-label comparisons.
 

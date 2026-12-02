@@ -129,9 +129,12 @@ impl QueryPlanner for SeriesEvalQueryPlanner {
         plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(SeriesEvalPlanner)])
-            .create_physical_plan(plan, session)
-            .await
+        DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(SeriesEvalPlanner),
+            Arc::new(crate::merge_labelset::MergeSeriesWithSameLabelsetPlanner),
+        ])
+        .create_physical_plan(plan, session)
+        .await
     }
 }
 

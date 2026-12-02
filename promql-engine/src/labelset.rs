@@ -13,6 +13,13 @@
 //! rows that lost their names into one series and is not a duplicate at
 //! all.
 //!
+//! The exception is `label_replace` and `label_join`, whose
+//! `mergeSeriesWithSameLabelset` is not behind that flag and runs at the
+//! call, before an aggregation above can fold the collision away; see
+//! `crate::merge_labelset`. The name a row is still to lose takes part in
+//! that comparison upstream, which is why the planner skips the call's check
+//! where this engine has already dropped it.
+//!
 //! Upstream errors only when two such series share a timestamp, and
 //! merges them into one series when they do not. Two metrics alike in
 //! every label but the name, sampled over windows that do not overlap,
@@ -23,11 +30,12 @@
 //! matrix consumers must merge interleaved spans within a label run.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{AsArray, RecordBatch, StringViewArray};
 use datafusion::arrow::datatypes::TimestampMillisecondType;
+use datafusion::common::hash_utils::{create_hashes, RandomState};
 
 use crate::error::EngineError;
 use crate::series::{self, BLOCK_START, LABELS, SAMPLES, TIMESTAMP};
@@ -45,8 +53,35 @@ pub(crate) fn finalize(
     batches: &[RecordBatch],
     ordered: bool,
 ) -> Result<Vec<RecordBatch>, EngineError> {
+    let batches = nonempty(batches)?;
+    let rows = OrderedRows::new(&batches)?;
+    rows.reject_same_labelset()?;
+    if ordered {
+        drop(rows);
+        Ok(batches)
+    } else {
+        Ok(rows.into_batches(&batches))
+    }
+}
+
+/// `mergeSeriesWithSameLabelset`'s check alone, for a node inside the plan:
+/// empty rows are dropped and the rest come back in input order, equal
+/// label sets left as separate rows. Like upstream's `ContainsSameLabelset`
+/// fast path, label hashes rule out the common case before any row is
+/// ordered; a repeated hash, colliding or not, takes the exact walk.
+pub(crate) fn reject_same_labelset(
+    batches: &[RecordBatch],
+) -> Result<Vec<RecordBatch>, EngineError> {
+    let batches = nonempty(batches)?;
+    if repeats_a_label_hash(&batches)? {
+        OrderedRows::new(&batches)?.reject_same_labelset()?;
+    }
+    Ok(batches)
+}
+
+fn nonempty(batches: &[RecordBatch]) -> Result<Vec<RecordBatch>, EngineError> {
     let mut validated = None;
-    let batches = batches
+    batches
         .iter()
         .map(|batch| {
             let schema = batch.schema();
@@ -56,15 +91,32 @@ pub(crate) fn finalize(
             validated = Some(schema);
             Ok(series::drop_empty(batch))
         })
-        .collect::<Result<Vec<_>, EngineError>>()?;
-    let rows = OrderedRows::new(&batches)?;
-    rows.reject_same_labelset()?;
-    if ordered {
-        drop(rows);
-        Ok(batches)
-    } else {
-        Ok(rows.into_batches(&batches))
+        .collect()
+}
+
+fn repeats_a_label_hash(batches: &[RecordBatch]) -> Result<bool, EngineError> {
+    let state = RandomState::default();
+    let mut seen = HashSet::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
+    let mut hashes = Vec::new();
+    for batch in batches {
+        // The struct hash pairs fields by position, as `compare` does.
+        if batch.schema_ref() != batches[0].schema_ref() {
+            return Err(EngineError::Schema(
+                "result batches differ in schema".into(),
+            ));
+        }
+        hashes.clear();
+        hashes.resize(batch.num_rows(), 0);
+        create_hashes(
+            [batch.column_by_name(LABELS).expect("validated")],
+            &state,
+            &mut hashes,
+        )?;
+        if !hashes.iter().all(|&hash| seen.insert(hash)) {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 /// `labels.Compare`, then block start, with stable ties. Struct ordering
@@ -291,10 +343,14 @@ mod tests {
     /// refuses a duplicate label set, which is the very input under test
     /// here — a plan that emits one is what this catches.
     fn check(batches: Vec<Vec<Series>>) -> Result<(), EngineError> {
+        finalize(&batches_of(batches), false).map(|_| ())
+    }
+
+    fn batches_of(batches: Vec<Vec<Series>>) -> Vec<RecordBatch> {
         let names = label_names_of(&batches.concat());
         let one = |row| encode(&names, std::slice::from_ref(row));
         let schema = one(&batches[0][0]).schema();
-        let batches: Vec<RecordBatch> = batches
+        batches
             .iter()
             .map(|rows| {
                 datafusion::arrow::compute::concat_batches(
@@ -303,8 +359,48 @@ mod tests {
                 )
                 .unwrap()
             })
-            .collect();
-        finalize(&batches, false).map(|_| ())
+            .collect()
+    }
+
+    /// The hash pass decides nothing alone: a repeated label set still
+    /// takes the exact walk, and the batches leave in their input order.
+    #[test]
+    fn the_mid_plan_check_agrees_with_finalize_and_keeps_input_order() {
+        let cases = [
+            (
+                vec![
+                    vec![row("envoy-2", "a", vec![0]), row("envoy-1", "a", vec![0])],
+                    vec![row("envoy-0", "a", vec![0])],
+                ],
+                true,
+            ),
+            (
+                vec![vec![
+                    row("envoy-1", "a", vec![60_000]),
+                    row("envoy-1", "a", vec![0, 30_000]),
+                ]],
+                true,
+            ),
+            (
+                vec![
+                    vec![row("envoy-1", "a", vec![0, 30_000])],
+                    vec![
+                        row("envoy-2", "a", vec![0]),
+                        row("envoy-1", "a", vec![30_000]),
+                    ],
+                ],
+                false,
+            ),
+        ];
+        for (rows, passes) in cases {
+            let batches = batches_of(rows);
+            assert_eq!(finalize(&batches, false).is_ok(), passes);
+            match reject_same_labelset(&batches) {
+                Ok(checked) if passes => assert_eq!(checked, batches),
+                Err(err) if !passes => assert_eq!(err.to_string(), SAME_LABELSET),
+                other => panic!("expected passes={passes}, got {other:?}"),
+            }
+        }
     }
 
     #[test]

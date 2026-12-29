@@ -83,15 +83,30 @@ inner expression, so nested subqueries, scalar folds and selectors all follow
 it. `@ start()` and `@ end()` still name the bounds of the whole query. A
 subquery without a step takes `EngineOptions::no_step_subquery_interval`.
 
-A selector inside a subquery asks the store for the range its grid reads. That
-can be narrower than the range Go Prometheus asks for: `getTimeRangesForSelector`
-adds up ranges and offsets without aligning them to a grid.
-
 The function over the subquery is an ordinary `SeriesEval` on the outer grid.
-`EvalSubquery` (`subquery/eval.rs`, after `evalSubquery` in Go Prometheus) makes
-its input from the inner result. An inner series is one row per store block, in
-any partition, without an ID, and an outer window reaches over those blocks. So
-the operator:
+`EvalSubquery` (after `evalSubquery` in Go Prometheus) makes its input from the
+inner result, in one of two ways.
+
+**Per block** (`subquery/per_block.rs`), if the inner expression is a selector,
+or range functions down to one. The selector asks the store to reach back at
+every block over the ranges of the subqueries around it too, as
+`getTimeRangesForSelector` adds them up. A block then holds everything its outer
+steps read. The evaluations inside also answer the inner steps before a block's
+start that those outer steps read (`Lead`), and leave one row per series and
+block. `EvalSubquery` only numbers those rows: nothing is held, and the
+partitions of the store stay apart. The blocks are cut over the outer steps, not
+the inner ones, which can end before the last outer step does.
+
+The inner steps near an edge are evaluated in both blocks. So that this stays
+less than twice the work with blocks of 2h, the ranges may add up to 2h at most.
+A query with a single outer window end, such as an instant query, reads one
+block, and has no limit.
+
+**Collected** (`subquery/eval.rs`), for every other inner expression. A selector
+asks the store for the range its grid reads, which can be narrower than what Go
+Prometheus asks for. An inner series is one row per store block, in any
+partition, without an ID, and an outer window reaches over those blocks. So the
+operator:
 
 - collects the whole inner result in one partition,
 - gives every full label set an ID, and keeps its labels once,
@@ -104,13 +119,18 @@ time, and an inner batch is released after its last row. Rows of one
 label set whose times interleave are merged into one row. A time they share is
 the "same labelset" error of Go Prometheus.
 
-This is a pipeline breaker, and its memory grows with inner series × inner
+Without delayed name removal, `rate` can turn two series into one that appears
+in both of their partitions. That is collected as well: at once if the selector
+does not fix `__name__`, and if the store answers with a `__type__` or
+`__unit__` label, which is known only once it has been asked. The blocks then
+have the longer reach, and only the first one uses it.
+
+Collecting is a pipeline breaker, and its memory grows with inner series × inner
 steps, as in Go Prometheus: 16 bytes a sample, and little else. It is reserved
 from the pool and never spilled. The unused capacity of a batch is given back
 before the batch is held. Blocks have their series in much the same order, so
 inner batches are released while the function over them builds its result, and
-`max_over_time(sum_over_time(rate(x[5m])[30m:5m])[1h:5m])` needs little more
-memory than one subquery. An aggregation returns slices of one allocation, which
+one collected subquery around another needs little more memory than one. An aggregation returns slices of one allocation, which
 is released only after its last slice.
 
 The name of an inner series is kept up to the function over the subquery, even

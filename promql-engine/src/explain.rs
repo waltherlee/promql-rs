@@ -475,7 +475,21 @@ fn render_series_eval(eval: &SeriesEval) -> Option<String> {
             p.end_ms,
         ),
     };
-    Some(format!("SeriesEval: {call} per series per block"))
+    let lead = match eval.lead {
+        None => String::new(),
+        Some(lead) => {
+            let first = if lead.first_block_ms.is_some() {
+                "the first"
+            } else {
+                "it"
+            };
+            format!(
+                " and the {} before {first}",
+                Duration::from_millis(lead.ms).ok()?
+            )
+        }
+    };
+    Some(format!("SeriesEval: {call} per series per block{lead}"))
 }
 
 /// Appends PromQL's own selector-modifier suffix — `offset` before `@`,

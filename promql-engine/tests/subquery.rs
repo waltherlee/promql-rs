@@ -8,8 +8,8 @@ use datafusion::catalog::Session;
 use datafusion::physical_plan::ExecutionPlan;
 use promql_engine::series::{coalesce, decode, Series};
 use promql_engine::{
-    Engine, EngineError, EngineOptions, InstantResult, MemorySeriesSource, RangeQuery, SelectHints,
-    SeriesSource,
+    explain_plan, Engine, EngineError, EngineOptions, InstantResult, MemorySeriesSource,
+    RangeQuery, SelectHints, SeriesSource,
 };
 use promql_parser::ast::LabelMatcher;
 
@@ -77,6 +77,19 @@ async fn answer(
     Ok(coalesce(decode(&batches).unwrap()).unwrap())
 }
 
+/// Whether each block answers `query` by itself, and whether any of its
+/// subqueries is collected.
+async fn paths(source: &dyn SeriesSource, query: &str, delayed: bool) -> (bool, bool) {
+    let engine = Engine::with_options(EngineOptions::new().with_delayed_name_removal(delayed));
+    let range = RangeQuery::new(300_000, 600_000, 100_000);
+    let plan = engine.plan_async(source, query, &range).await.unwrap();
+    let plan = explain_plan(&plan);
+    (
+        plan.contains("EvalSubquery: per block\n"),
+        plan.contains("EvalSubquery\n"),
+    )
+}
+
 fn assert_is(series: &[Series], want: &[Row], query: &str) {
     let got: Vec<(Vec<_>, Vec<_>)> = series
         .iter()
@@ -91,6 +104,20 @@ fn assert_is(series: &[Series], want: &[Row], query: &str) {
         .map(|(labels, samples)| (labels.to_vec(), samples.to_vec()))
         .collect();
     assert_eq!(got, want, "{query}");
+}
+
+/// A series, with a NaN equal to itself.
+type Bits<'a> = (Vec<(&'a str, &'a str)>, Vec<(i64, u64)>);
+
+fn bits(series: &[Series]) -> Vec<Bits<'_>> {
+    series
+        .iter()
+        .map(|series| {
+            let values = series.values().iter().map(|v| v.to_bits());
+            let times = series.timestamps().iter().copied();
+            (series.labels().collect(), times.zip(values).collect())
+        })
+        .collect()
 }
 
 /// The expected answers were printed by Go Prometheus, not worked out by hand.
@@ -190,6 +217,94 @@ async fn every_answer_is_the_one_go_prometheus_gives() {
         for source in stores() {
             let series = answer(&source, query, range, true).await;
             assert_is(&series.unwrap(), want, query);
+        }
+    }
+}
+
+/// The windows of the outer steps reach over the edges of the blocks, and
+/// the store cuts them anywhere. `* 1` changes no value and has the inner
+/// result collected, so the two sides are answered in different ways.
+#[tokio::test]
+async fn a_block_answers_for_itself_what_all_blocks_answer_together() {
+    const RANGES: [Grid; 3] = [
+        (330_000, 1_050_000, 360_000),
+        // The inner steps end before the last outer step, at 1200s, which is
+        // also where a block of 300s starts.
+        (300_000, 1_250_000, 60_000),
+        (690_000, 690_000, 0),
+    ];
+    let cases = [
+        ("sum_over_time(", "a", "[4m:90s])"),
+        ("count_over_time(", "a offset 70s", "[7m:50s] offset -1m)"),
+        ("stddev_over_time(", "rate(a[2m])", "[5m:20s])"),
+        (
+            "sum_over_time(",
+            "increase(b[1m] offset 40s)",
+            "[6m:1m] offset 30s)",
+        ),
+        ("sum_over_time(", "rate(a[2m])", "[5m:20s] @ 800)"),
+        ("rate(", "a", "[3m:13s])"),
+        ("avg_over_time(", "sum_over_time(a[2m:20s])", "[5m:70s])"),
+        (
+            "sum_over_time(",
+            "max_over_time(rate(a[1m] offset 10s)[2m:30s] offset 80s)",
+            "[5m:170s] offset 20s)",
+        ),
+        (
+            "sum_over_time(",
+            "quantile_over_time(0.3, a[2m])",
+            "[5m:1m])",
+        ),
+        ("sum_over_time(", "predict_linear(a[2m], 60)", "[5m:1m])"),
+    ];
+    for (function, inner, range) in cases {
+        let one = format!("{function}{inner}{range}");
+        let all = format!("{function}({inner} * 1){range}");
+        for source in stores() {
+            assert_eq!(paths(&source, &one, false).await, (true, false), "{one}");
+            assert!(paths(&source, &all, false).await.1, "{all}");
+            for grid in RANGES {
+                let one_by_one = answer(&source, &one, grid, false).await.unwrap();
+                let together = answer(&source, &all, grid, false).await.unwrap();
+                assert!(!together.is_empty(), "{all} at {grid:?}");
+                assert_eq!(bits(&one_by_one), bits(&together), "{one} at {grid:?}");
+            }
+        }
+    }
+}
+
+/// The type of `m` changes at 5m. `rate` drops it, so the two are one series
+/// from then on, as in Go Prometheus, and not two with the same labels. The
+/// store says so only when it is asked, after which it is not asked again.
+#[tokio::test]
+async fn series_that_differ_only_in_the_type_are_one_without_it() {
+    let series: Vec<_> = [
+        r#"m{pod="x", __type__="gauge"} 0+3x9"#,
+        r#"m{pod="x", __type__="counter"} _x10 0+6x20"#,
+    ]
+    .iter()
+    .map(|line| promql_parser::parse_series_desc(line).unwrap())
+    .collect();
+    let whole = || MemorySeriesSource::from_descriptions(&series, 30.0);
+    let cut = whole()
+        .blocks(NonZeroU64::new(70_000).unwrap())
+        .partitions(NonZeroUsize::new(3).unwrap());
+    for source in [whole(), cut] {
+        for query in [
+            "count_over_time(rate(m[1m])[5m:1m])",
+            "count_over_time(last_over_time(rate(m[1m] offset 30s)[1m:1m])[5m:1m])",
+        ] {
+            let got = answer(&source, query, (300_000, 600_000, 100_000), false).await;
+            let got = got.unwrap_or_else(|err| panic!("{query}: {err}"));
+            assert_eq!(paths(&source, query, false).await, (false, true), "{query}");
+            assert_eq!(paths(&source, query, true).await, (true, false), "{query}");
+            let collected = query.replace("rate(m[1m])", "(rate(m[1m]) * 1)");
+            let collected =
+                collected.replace("rate(m[1m] offset 30s)", "(rate(m[1m] offset 30s) * 1)");
+            assert_ne!(query, collected);
+            let want = answer(&source, &collected, (300_000, 600_000, 100_000), false).await;
+            assert_eq!(bits(&got), bits(&want.unwrap()), "{query}");
+            assert_eq!(got.len(), 1, "{query}");
         }
     }
 }

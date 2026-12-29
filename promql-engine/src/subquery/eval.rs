@@ -11,6 +11,8 @@
 //! window also reaches over the edges of those blocks, so every row leaves in
 //! one block over all time. Nothing leaves before the inner result is
 //! complete: any later batch may hold more of a series.
+//!
+//! [`per_block`](super::per_block) says when none of this is needed.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -52,6 +54,7 @@ use crate::series::{
     self, Block, SamplesBuilder, BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID,
 };
 use crate::series_eval::exec::samples_with_declared_fields;
+use crate::subquery::per_block::EvalSubqueryPerBlockExec;
 
 #[cfg(test)]
 mod tests;
@@ -66,10 +69,10 @@ const ALL_TIME: Block = Block {
 /// Bounds a batch built here as `SeriesEvalExec` bounds its own.
 const BATCH_SAMPLES: usize = 1 << 20;
 
-const CANONICAL: [&str; 4] = [LABELS, SAMPLES, BLOCK_START, BLOCK_END];
+pub(crate) const CANONICAL: [&str; 4] = [LABELS, SAMPLES, BLOCK_START, BLOCK_END];
 
 /// The canonical columns of `input` and the ID added to them, bound by name.
-fn with_series_id(input: &Schema) -> Result<Schema> {
+pub(crate) fn with_series_id(input: &Schema) -> Result<Schema> {
     let mut fields = CANONICAL
         .into_iter()
         .map(|name| input.field_with_name(name).cloned())
@@ -81,20 +84,24 @@ fn with_series_id(input: &Schema) -> Result<Schema> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct EvalSubquery {
     input: LogicalPlan,
+    /// The rows are one per series and block, and each block holds all that
+    /// the function above reads for its steps. Else they are collected.
+    per_block: bool,
     schema: DFSchemaRef,
 }
 
 impl PartialOrd for EvalSubquery {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.input.partial_cmp(&other.input)
+        (&self.input, self.per_block).partial_cmp(&(&other.input, other.per_block))
     }
 }
 
 impl EvalSubquery {
-    pub(crate) fn try_new(input: LogicalPlan) -> Result<Self> {
+    pub(crate) fn try_new(input: LogicalPlan, per_block: bool) -> Result<Self> {
         let schema = with_series_id(input.schema().as_arrow())?;
         Ok(Self {
             input,
+            per_block,
             schema: Arc::new(DFSchema::try_from(schema)?),
         })
     }
@@ -120,7 +127,11 @@ impl UserDefinedLogicalNodeCore for EvalSubquery {
         Vec::new()
     }
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "EvalSubquery")
+        write!(f, "EvalSubquery")?;
+        match self.per_block {
+            false => Ok(()),
+            true => write!(f, ": per block"),
+        }
     }
     fn with_exprs_and_inputs(
         &self,
@@ -130,7 +141,7 @@ impl UserDefinedLogicalNodeCore for EvalSubquery {
         if !exprs.is_empty() || inputs.len() != 1 {
             return internal_err!("EvalSubquery takes no expressions and exactly one input");
         }
-        Self::try_new(inputs.swap_remove(0))
+        Self::try_new(inputs.swap_remove(0), self.per_block)
     }
     fn necessary_children_exprs(&self, _output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
         // All labels, whatever is read above: they are what tells two inner
@@ -158,15 +169,17 @@ impl ExtensionPlanner for EvalSubqueryPlanner {
         _session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if node.as_any().downcast_ref::<EvalSubquery>().is_none() {
+        let Some(eval) = node.as_any().downcast_ref::<EvalSubquery>() else {
             return Ok(None);
-        }
+        };
         let [input] = physical_inputs else {
             return internal_err!("EvalSubquery requires one physical input");
         };
-        Ok(Some(Arc::new(EvalSubqueryExec::try_new(Arc::clone(
-            input,
-        ))?)))
+        let input = Arc::clone(input);
+        Ok(Some(match eval.per_block {
+            true => Arc::new(EvalSubqueryPerBlockExec::try_new(input)?),
+            false => Arc::new(EvalSubqueryExec::try_new(input)?),
+        }))
     }
 }
 
@@ -784,7 +797,7 @@ impl StorageSeries {
     }
 }
 
-fn column<'a>(batch: &'a RecordBatch, name: &str) -> &'a ArrayRef {
+pub(crate) fn column<'a>(batch: &'a RecordBatch, name: &str) -> &'a ArrayRef {
     batch.column_by_name(name).expect("bound inner column")
 }
 

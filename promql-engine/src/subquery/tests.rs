@@ -1,5 +1,5 @@
-//! The grid each subquery is planned on, read from what its selectors ask
-//! the store for. `tests/subquery.rs` checks the answers.
+//! The grid each subquery is planned on, and what its selectors ask the store
+//! for. `tests/subquery.rs` checks the answers.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,8 +10,14 @@ use crate::{
 };
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::datasource::source_as_provider;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::ExecutionPlan;
 use promql_parser::ast::LabelMatcher;
+
+use crate::series_eval::SeriesEval;
+use crate::source::SelectorTable;
 
 /// The start, the end and the step, in ms. The end need not be a step. As a
 /// query's range, a step of 0 is an instant query.
@@ -56,7 +62,7 @@ async fn plan(
     options: EngineOptions,
     query: &str,
     (start_ms, end_ms, step_ms): Grid,
-) -> (Result<(), EngineError>, Vec<(String, SelectHints)>) {
+) -> (Result<LogicalPlan, EngineError>, Vec<(String, SelectHints)>) {
     let engine = Engine::with_options(options);
     let source = Recorder::default();
     let planned = match step_ms {
@@ -66,16 +72,37 @@ async fn plan(
             engine.plan_async(&source, query, &range).await
         }
     };
-    (planned.map(drop), source.seen.into_inner().unwrap())
+    (planned, source.seen.into_inner().unwrap())
 }
 
-/// The times a selector is evaluated at, less its offset.
-fn evaluated(hints: &SelectHints) -> Grid {
-    (
-        hints.start_ms + hints.window_ms,
-        hints.end_ms,
-        hints.step_ms.expect("every selector has a step"),
-    )
+/// The times each selector is evaluated at, less its offset. Not from what the
+/// store is asked for: a block that answers a subquery by itself needs more.
+fn evaluated(plan: &LogicalPlan) -> Vec<(String, Grid)> {
+    let mut found = Vec::new();
+    plan.apply(|node| {
+        let LogicalPlan::Extension(extension) = node else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let eval = extension.node.as_any().downcast_ref::<SeriesEval>();
+        if let (Some(eval), [LogicalPlan::TableScan(scan)]) = (eval, node.inputs().as_slice()) {
+            let table = source_as_provider(&scan.source)?;
+            let table = table.downcast_ref::<SelectorTable>().unwrap();
+            let params = eval.params;
+            let (start, end) = match params.at_ms {
+                Some(at) => (at, at),
+                None => (params.start_ms, params.end_ms),
+            };
+            let times = (
+                start - params.offset_ms,
+                end - params.offset_ms,
+                params.step_ms,
+            );
+            found.push((table.name().to_string(), times));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    found
 }
 
 /// The expected grids were printed by Go Prometheus from `runSubquery`, not
@@ -161,11 +188,12 @@ async fn every_grid_is_the_one_go_prometheus_evaluates() {
         ),
     ];
     for (query, range, want) in cases {
-        let (planned, seen) = plan(EngineOptions::new(), query, range).await;
-        planned.unwrap_or_else(|err| panic!("{query}: {err}"));
-        let got: Vec<_> = seen
+        let (planned, _) = plan(EngineOptions::new(), query, range).await;
+        let planned = planned.unwrap_or_else(|err| panic!("{query}: {err}"));
+        let got = evaluated(&planned);
+        let got: Vec<_> = got
             .iter()
-            .map(|(name, hints)| (name.as_str(), evaluated(hints)))
+            .map(|(name, grid)| (name.as_str(), *grid))
             .collect();
         assert_eq!(got, want, "{query} at {range:?}");
     }
@@ -175,14 +203,29 @@ async fn every_grid_is_the_one_go_prometheus_evaluates() {
 /// between does not hide it.
 ///
 /// Go Prometheus asks for 1..600000 here. It adds up the ranges without
-/// aligning them to the grid, so it reads samples that no step uses.
+/// aligning them to the grid, and so does a selector whose blocks answer the
+/// subquery. One whose steps are collected is asked for no more than they read.
 #[tokio::test]
-async fn the_store_is_told_the_function_and_only_the_range_the_steps_read() {
+async fn the_store_is_told_the_function_and_the_range_the_steps_read() {
     let at = instant(600_000);
-    let (_, seen) = plan(EngineOptions::new(), "max_over_time(a[5m:1m])", at).await;
-    let hints = &seen[0].1;
-    assert_eq!(hints.func.as_deref(), Some("max_over_time"));
-    assert_eq!((hints.start_ms, hints.end_ms), (60_000, 600_000));
+    for (query, func, want) in [
+        (
+            "max_over_time(a[5m:1m])",
+            "max_over_time",
+            (0, 600_000, 600_000),
+        ),
+        (
+            "max_over_time((-a)[5m:1m])",
+            "max_over_time",
+            (60_000, 600_000, 300_000),
+        ),
+    ] {
+        let (_, seen) = plan(EngineOptions::new(), query, at).await;
+        let hints = &seen[0].1;
+        assert_eq!(hints.func.as_deref(), Some(func), "{query}");
+        let got = (hints.start_ms, hints.end_ms, hints.window_ms);
+        assert_eq!(got, want, "{query}");
+    }
 
     let query = "max_over_time(rate(a[5m])[5m:1m])";
     let (_, seen) = plan(EngineOptions::new(), query, at).await;
@@ -197,10 +240,10 @@ async fn an_at_inside_a_subquery_does_not_move_with_the_offset_outside() {
     for offset in ["-3m", "-4m"] {
         let query =
             format!("max_over_time((a + max_over_time(b[5m:1m] @ 100))[5m:1m] offset {offset})");
-        let (_, seen) = plan(EngineOptions::new(), &query, instant(600_000)).await;
+        let (planned, _) = plan(EngineOptions::new(), &query, instant(600_000)).await;
         assert_eq!(
-            evaluated(&seen[1].1),
-            (-180_000, 100_000, 60_000),
+            evaluated(&planned.unwrap())[1],
+            ("b".into(), (-180_000, 100_000, 60_000)),
             "{query}"
         );
     }
@@ -212,13 +255,31 @@ async fn an_at_inside_a_subquery_does_not_move_with_the_offset_outside() {
 async fn the_default_step_is_the_option_and_a_written_step_wins() {
     let at = instant(615_000);
     let options = || EngineOptions::new().with_no_step_subquery_interval(Duration::from_secs(25));
-    let (_, seen) = plan(options(), "max_over_time(a[5m:])", at).await;
-    assert_eq!(evaluated(&seen[0].1), (325_000, 615_000, 25_000));
-    let (_, seen) = plan(options(), "max_over_time(a[5m:1m])", at).await;
-    assert_eq!(evaluated(&seen[0].1), (360_000, 615_000, 60_000));
-    // Unset, it is 1m.
-    let (_, seen) = plan(EngineOptions::new(), "max_over_time(a[5m:])", at).await;
-    assert_eq!(evaluated(&seen[0].1), (360_000, 615_000, 60_000));
+    for (options, query, want) in [
+        (
+            options(),
+            "max_over_time(a[5m:])",
+            (325_000, 615_000, 25_000),
+        ),
+        (
+            options(),
+            "max_over_time(a[5m:1m])",
+            (360_000, 615_000, 60_000),
+        ),
+        // Unset, it is 1m.
+        (
+            EngineOptions::new(),
+            "max_over_time(a[5m:])",
+            (360_000, 615_000, 60_000),
+        ),
+    ] {
+        let (planned, _) = plan(options, query, at).await;
+        assert_eq!(
+            evaluated(&planned.unwrap()),
+            [("a".into(), want)],
+            "{query}"
+        );
+    }
 }
 
 /// Each entry point hands the option to the planner by itself.
@@ -252,7 +313,12 @@ async fn a_selector_inside_a_subquery_keeps_the_lookback_of_the_query() {
     let engine = Engine::new();
     let planned = engine.plan_async(&source, "max_over_time(a[5m:1m])", &range);
     planned.await.unwrap();
-    assert_eq!(source.seen.into_inner().unwrap()[0].1.window_ms, 120_000);
+    let window_ms = source.seen.into_inner().unwrap()[0].1.window_ms;
+    assert_eq!(
+        window_ms,
+        120_000 + 5 * 60_000,
+        "and the range of the subquery"
+    );
 }
 
 /// A `by` reads the labels of the series below the subquery, as it does

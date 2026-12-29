@@ -24,6 +24,7 @@ use crate::buffer::Kernel;
 use crate::params::Params;
 use crate::series::{BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID};
 use crate::subquery::eval::EvalSubqueryPlanner;
+use crate::subquery::per_block::Lead;
 
 pub(crate) mod exec;
 mod state;
@@ -33,6 +34,8 @@ pub(crate) struct SeriesEval {
     input: LogicalPlan,
     pub(crate) kernel: Kernel,
     pub(crate) params: Params,
+    /// Set inside a subquery that is answered block by block.
+    pub(crate) lead: Option<Lead>,
     schema: DFSchemaRef,
 }
 
@@ -40,10 +43,11 @@ impl PartialOrd for SeriesEval {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         // Like native logical nodes, compare semantic fields rather than the
         // output DFSchema, which is derived only from input and not ordered.
-        (&self.input, self.kernel, self.params).partial_cmp(&(
+        (&self.input, self.kernel, self.params, self.lead).partial_cmp(&(
             &other.input,
             other.kernel,
             other.params,
+            other.lead,
         ))
     }
 }
@@ -65,8 +69,13 @@ impl SeriesEval {
             input,
             kernel,
             params,
+            lead: None,
             schema,
         })
+    }
+
+    pub(crate) fn with_lead(self, lead: Option<Lead>) -> Self {
+        Self { lead, ..self }
     }
 
     pub(crate) fn into_plan(self) -> LogicalPlan {
@@ -94,7 +103,11 @@ impl UserDefinedLogicalNodeCore for SeriesEval {
             f,
             "SeriesEval: kernel={:?}, grid={:?}",
             self.kernel, self.params
-        )
+        )?;
+        match self.lead {
+            None => Ok(()),
+            Some(lead) => write!(f, ", {lead:?}"),
+        }
     }
     fn with_exprs_and_inputs(
         &self,
@@ -104,7 +117,7 @@ impl UserDefinedLogicalNodeCore for SeriesEval {
         if !exprs.is_empty() || inputs.len() != 1 {
             return internal_err!("SeriesEval takes no expressions and exactly one input");
         }
-        Self::try_new(inputs.swap_remove(0), self.kernel, self.params)
+        Ok(Self::try_new(inputs.swap_remove(0), self.kernel, self.params)?.with_lead(self.lead))
     }
     fn necessary_children_exprs(&self, _output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
         // Samples-only output still needs full raw identity, samples and
@@ -159,11 +172,12 @@ impl ExtensionPlanner for SeriesEvalPlanner {
         if logical_inputs.len() != 1 || physical_inputs.len() != 1 {
             return internal_err!("SeriesEval requires one logical and physical input");
         }
-        Ok(Some(Arc::new(exec::SeriesEvalExec::try_new(
+        let exec = exec::SeriesEvalExec::try_new(
             Arc::clone(&physical_inputs[0]),
             eval.kernel,
             eval.params,
-        )?)))
+        )?;
+        Ok(Some(Arc::new(exec.with_lead(eval.lead))))
     }
 }
 

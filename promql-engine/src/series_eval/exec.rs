@@ -59,6 +59,7 @@ use crate::params::Params;
 use crate::series::{
     self, Block, SamplesBuilder, BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID,
 };
+use crate::subquery::per_block::Lead;
 
 const BATCH_SAMPLES: usize = 1 << 20;
 const INPUT_ROWS: usize = 8192;
@@ -75,6 +76,7 @@ pub(crate) struct SeriesEvalExec {
     properties: Arc<PlanProperties>,
     grid: Params,
     kernel: Kernel,
+    lead: Option<Lead>,
     metrics: ExecutionPlanMetricsSet,
     // A canonical-order subset; native ProjectionExec owns presentation.
     projection: Vec<usize>,
@@ -116,9 +118,14 @@ impl SeriesEvalExec {
             properties,
             grid,
             kernel,
+            lead: None,
             metrics: ExecutionPlanMetricsSet::new(),
             projection: vec![0, 1, 2, 3],
         })
+    }
+
+    pub(crate) fn with_lead(self, lead: Option<Lead>) -> Self {
+        Self { lead, ..self }
     }
 
     // Called on a fresh evaluator with indices into its canonical schema.
@@ -151,7 +158,11 @@ impl DisplayAs for SeriesEvalExec {
             } else {
                 ""
             }
-        )
+        )?;
+        match self.lead {
+            None => Ok(()),
+            Some(lead) => write!(f, ", {lead:?}"),
+        }
     }
 }
 impl ExecutionPlan for SeriesEvalExec {
@@ -210,6 +221,7 @@ impl ExecutionPlan for SeriesEvalExec {
         })?;
         Ok(Arc::new(
             Self::try_new(input, self.kernel, self.grid)?
+                .with_lead(self.lead)
                 .with_projection(self.projection.clone())?,
         ))
     }
@@ -243,6 +255,7 @@ impl ExecutionPlan for SeriesEvalExec {
             self.kernel,
             self.grid,
         )?
+        .with_lead(self.lead)
         .with_projection(indices.iter().map(|&i| self.projection[i]).collect())?;
         let pruned_schema = pruned.schema();
         let expressions = projection
@@ -291,6 +304,7 @@ impl ExecutionPlan for SeriesEvalExec {
             projection: self.projection.clone(),
             grid: self.grid,
             kernel: self.kernel,
+            lead: self.lead,
             batch_size: context.session_config().batch_size().min(i32::MAX as usize),
             pending: None,
             push_cursor: PushCursor::default(),
@@ -593,6 +607,7 @@ struct SeriesStream {
     projection: Vec<usize>,
     grid: Params,
     kernel: Kernel,
+    lead: Option<Lead>,
     batch_size: usize,
     // The complete arrays remain charged until the last raw row is consumed,
     // even while a finished output prefix waits for downstream demand.
@@ -687,8 +702,12 @@ impl SeriesStream {
         }
         let total = state::checked_sample_count([existing, count])?;
         if self.output.is_none() {
+            let bounds = self.block.as_ref().expect("open block").bounds;
             self.output = Some(Output::new(
-                self.block.as_ref().expect("open block").bounds,
+                match self.lead {
+                    None => bounds,
+                    Some(_) => Lead::steps(bounds, self.grid.offset_ms),
+                },
                 &self.fields,
                 self.needs_labels(),
             ));
@@ -713,6 +732,17 @@ impl SeriesStream {
         self.output_ready = output.rows() >= self.batch_size || total >= BATCH_SAMPLES;
         self.charge(0)?;
         Ok(true)
+    }
+
+    // Out of line: blocks are few, and inlined into the loop over the rows
+    // this slows every row down.
+    #[inline(never)]
+    fn open_block(&mut self, bounds: Block) {
+        let answers = self.lead.map_or(bounds, |lead| lead.widen(bounds));
+        self.block = Some(CurrentBlock {
+            bounds,
+            context: EvalContext::new(self.kernel, self.grid.for_block(answers)),
+        });
     }
 
     #[cfg(test)]
@@ -769,10 +799,7 @@ impl SeriesStream {
                         self.output_ready = true;
                         return Ok(row);
                     }
-                    self.block = Some(CurrentBlock {
-                        bounds,
-                        context: EvalContext::new(self.kernel, self.grid.for_block(bounds)),
-                    });
+                    self.open_block(bounds);
                 }
             }
             if self.current.is_none() {

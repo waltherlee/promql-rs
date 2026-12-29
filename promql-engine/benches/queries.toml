@@ -66,14 +66,26 @@ kernel = 'SeriesEval: quantile_over_time(0.95, samples[5m], '
 [[query]]
 name = "subquery"
 expr = "max_over_time(rate(http_requests_total[5m])[1h:5m])"
-kernel = ['SeriesEval: max_over_time(samples[1h], ', 'EvalSubquery', 'SeriesEval: rate(samples[5m], ']
-covers = "every range function over a subquery"
+kernel = ['SeriesEval: max_over_time(samples[1h], ', 'EvalSubquery: per block', 'SeriesEval: rate(samples[5m], ']
+covers = "every range function over a subquery of a selector or a range function"
 # What the subquery costs on top of `rate` is this case minus that one.
+
+# The longest range that is not collected, so the most repeated inner steps.
+[[query]]
+name = "subquery_2h"
+expr = "max_over_time(rate(http_requests_total[5m])[2h:5m])"
+kernel = ['SeriesEval: max_over_time(samples[2h], ', 'EvalSubquery: per block']
+
+[[query]]
+name = "subquery_collected"
+expr = "max_over_time((rate(http_requests_total[5m]) * 60)[1h:5m])"
+kernel = ['SeriesEval: max_over_time(samples[1h], ', "EvalSubquery\n"]
+covers = "a range function over a subquery of any other expression"
 
 [[query]]
 name = "subquery_nested"
 expr = "max_over_time(sum_over_time(rate(http_requests_total[5m])[30m:5m])[1h:5m])"
-kernel = ['SeriesEval: max_over_time(samples[1h], ', 'SeriesEval: sum_over_time(samples[30m], ', 'EvalSubquery']
+kernel = ['SeriesEval: max_over_time(samples[1h], ', 'SeriesEval: sum_over_time(samples[30m], ', 'EvalSubquery: per block']
 
 [[query]]
 name = "rate_anchored"

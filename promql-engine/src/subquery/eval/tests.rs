@@ -739,7 +739,7 @@ fn the_columns_below_are_bound_by_name() {
         let builder = LogicalPlanBuilder::from(empty);
         builder.project(columns).unwrap().build().unwrap()
     };
-    let node = EvalSubquery::try_new(input(CANONICAL.map(col).to_vec())).unwrap();
+    let node = EvalSubquery::try_new(input(CANONICAL.map(col).to_vec()), false).unwrap();
     // What the optimizer does when it computes something early.
     let reordered = [
         lit(1).alias("extracted"),
@@ -757,5 +757,5 @@ fn the_columns_below_are_bound_by_name() {
         node.necessary_children_exprs(&[1]),
         Some(vec![vec![3, 2, 4, 1]])
     );
-    assert!(EvalSubquery::try_new(input(vec![col(LABELS)])).is_err());
+    assert!(EvalSubquery::try_new(input(vec![col(LABELS)]), false).is_err());
 }

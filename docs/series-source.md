@@ -60,7 +60,8 @@ The inclusive millisecond range is binding and already accounts for the window,
 `@ − offset`, widened back by the instant lookback or range window, to the last step's
 window end. This follows `getTimeRangesForSelector` in Prometheus
 `promql/engine.go` at 83962c35. `window_ms` tells the store how far back to reach
-at **every** block, without interpreting PromQL.
+at **every** block, without interpreting PromQL. Inside a subquery it can include
+the subquery's range, up to 2h, or all of it for a query with one window end.
 
 The `anchored` and `smoothed` modifiers make a step read past its window:
 `anchored` one lookback before the window start, `smoothed` one lookback on

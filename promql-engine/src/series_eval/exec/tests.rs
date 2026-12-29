@@ -261,6 +261,7 @@ fn private_stream(exec: &SeriesEvalExec, ctx: &SessionContext, batch_size: usize
         projection: exec.projection.clone(),
         grid: exec.grid,
         kernel: exec.kernel,
+        lead: exec.lead,
         batch_size,
         pending: None,
         push_cursor: PushCursor::default(),
@@ -1828,4 +1829,46 @@ async fn empty_input_has_no_output_and_all_grids_share_execution() {
             .is_empty());
     }
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+}
+
+/// The optimizer rebuilds the operator, over another child and with fewer
+/// columns. Without its lead it would leave steps out of an inner result.
+#[test]
+fn rebuilding_keeps_the_lead_before_each_block() {
+    let input = batch(&[(BLOCK, 1, "a", &[(0, 1.0)])], false);
+    let source: Arc<dyn ExecutionPlan> =
+        MemorySourceConfig::try_new_exec(&[vec![input.clone()]], input.schema(), None).unwrap();
+    let grid = Params {
+        start_ms: 0,
+        end_ms: 100,
+        step_ms: 10,
+        window_ms: 20,
+        offset_ms: 0,
+        at_ms: None,
+        reach: Reach::NONE,
+    };
+    let lead = Some(Lead {
+        ms: 70,
+        first_block_ms: Some(5),
+    });
+    let kernel = Kernel::Selector(crate::selector::Pick::Value);
+    let exec = SeriesEvalExec::try_new(source.clone(), kernel, grid)
+        .unwrap()
+        .with_lead(lead);
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(exec);
+
+    let options = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+    let rebuilt = exec
+        .clone()
+        .replace_children(vec![source], options)
+        .unwrap();
+    assert_eq!(lower(&rebuilt).lead, lead);
+
+    let samples = ProjectionExpr {
+        expr: Arc::new(Column::new_with_schema(SAMPLES, &exec.schema()).unwrap()),
+        alias: SAMPLES.into(),
+    };
+    let projection = ProjectionExec::try_new(vec![samples], exec.clone()).unwrap();
+    let swapped = exec.try_swapping_with_projection(&projection).unwrap();
+    assert_eq!(lower(&swapped.expect("fewer columns")).lead, lead);
 }

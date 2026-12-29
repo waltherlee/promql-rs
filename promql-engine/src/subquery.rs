@@ -17,6 +17,7 @@ use crate::params::Params;
 use crate::plan::{check_steps, check_time_bound, duration_ms, RangeQuery};
 
 pub(crate) mod eval;
+pub(crate) mod per_block;
 #[cfg(test)]
 mod tests;
 

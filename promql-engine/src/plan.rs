@@ -67,6 +67,7 @@ use crate::sort;
 use crate::source::{Grouping, SelectHints, SelectorTable, SeriesSource};
 use crate::subquery;
 use crate::subquery::eval::EvalSubquery;
+use crate::subquery::per_block::{Lead, PerBlock};
 use crate::to_scalar;
 use crate::value_type::{value_type, ValueType};
 use crate::{scalar, series};
@@ -262,6 +263,7 @@ async fn plan_grid(
         stages: 0,
         delayed_name_removal,
         no_step_subquery_interval,
+        per_block: None,
     };
     let planned = match range_selector(expr) {
         Some(ms) => planner.matrix(ms).await?,
@@ -548,6 +550,8 @@ struct Planner<'a> {
     delayed_name_removal: bool,
     /// [`crate::EngineOptions::no_step_subquery_interval`].
     no_step_subquery_interval: Duration,
+    /// Set inside a subquery that each block of the store answers by itself.
+    per_block: Option<PerBlock>,
 }
 
 type Planning<'f> = Pin<Box<dyn Future<Output = Result<Planned, EngineError>> + Send + 'f>>;
@@ -682,13 +686,19 @@ impl Planner<'_> {
     /// equal is a one-step range query, not an instant one, and guessing
     /// otherwise would withhold a grid the store can still align to.
     fn hints(&self, params: &Params, range_ms: Option<i64>, above: Above) -> SelectHints {
-        let (start_ms, end_ms) = params.select_range();
+        let (start_ms, end_ms, window_ms) = match self.per_block {
+            Some(blocks) => blocks.select(params.read_ms(), params.offset_ms),
+            None => {
+                let (start_ms, end_ms) = params.select_range();
+                (start_ms, end_ms, params.read_ms())
+            }
+        };
         SelectHints {
             start_ms,
             end_ms,
             // An anchored or smoothed step reads past its window, and
             // the store must reach back far enough at every block for it.
-            window_ms: params.read_ms(),
+            window_ms,
             step_ms: Some(self.grid.step_ms),
             range_ms,
             func: above.func.map(str::to_string),
@@ -714,6 +724,9 @@ impl Planner<'_> {
         )
         .await?;
         let label_names = table.label_names();
+        if let Some(blocks) = &mut self.per_block {
+            blocks.observe(&label_names);
+        }
         let index = self.selectors;
         self.selectors += 1;
         let builder = LogicalPlanBuilder::scan(
@@ -760,7 +773,9 @@ impl Planner<'_> {
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         let hints = self.hints(&params, None, above);
         let (builder, label_names) = self.scan(vs, hints).await?;
-        let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
+        let eval = SeriesEval::try_new(builder.build()?, kernel, params)?
+            .with_lead(self.lead(&params))
+            .into_plan();
         let builder = LogicalPlanBuilder::from(eval);
         let (labels_expr, label_names, marked) = match pick {
             selector::Pick::Value => (col(LABELS), label_names, false),
@@ -1672,6 +1687,7 @@ impl Planner<'_> {
             },
         );
         let (builder, input_names) = self.scan(vs, hints).await?;
+        let lead = self.lead(&params);
         self.range_rows(
             Planned {
                 plan: builder.build()?,
@@ -1680,6 +1696,7 @@ impl Planner<'_> {
             },
             op,
             params,
+            lead,
             above,
         )
     }
@@ -1690,10 +1707,13 @@ impl Planner<'_> {
         input: Planned,
         op: RangeOp,
         params: Params,
+        lead: Option<Lead>,
         above: Above<'_>,
     ) -> Result<Planned, EngineError> {
         let drops_metric_name = op.drops_metric_name();
-        let eval = SeriesEval::try_new(input.plan, Kernel::Range(op), params)?.into_plan();
+        let eval = SeriesEval::try_new(input.plan, Kernel::Range(op), params)?
+            .with_lead(lead)
+            .into_plan();
         let builder = LogicalPlanBuilder::from(eval);
         if !drops_metric_name {
             // What the input asked to drop stays asked for: `last_over_time`
@@ -1734,7 +1754,7 @@ impl Planner<'_> {
             reads: None,
             ..above
         };
-        let Some((inner, window)) = self.subquery(sq, inside).await? else {
+        let Some((inner, window, per_block)) = self.subquery(sq, inside).await? else {
             return Ok(Planned {
                 plan: LogicalPlan::EmptyRelation(EmptyRelation {
                     produce_one_row: false,
@@ -1745,20 +1765,32 @@ impl Planner<'_> {
             });
         };
         let input = Planned {
-            plan: EvalSubquery::try_new(inner.plan)?.into_plan(),
+            plan: EvalSubquery::try_new(inner.plan, per_block)?.into_plan(),
             ..inner
         };
-        self.range_rows(input, op, window, above)
+        // Collected rows are in one block over all time, before which there
+        // is nothing.
+        let lead = match per_block {
+            true => self.lead(&window),
+            false => None,
+        };
+        self.range_rows(input, op, window, lead, above)
+    }
+
+    /// What each block answers before its start, on the grid being planned.
+    fn lead(&self, params: &Params) -> Option<Lead> {
+        self.per_block.map(|blocks| blocks.lead(params.offset_ms))
     }
 
     /// The expression inside `sq` on the subquery's own grid, as
     /// `runSubquery` in Go Prometheus evaluates it in a child evaluator, and
     /// the window each outer step reads of it. `None` for a grid with no step.
+    /// The last value is whether each block of the result answers by itself.
     async fn subquery(
         &mut self,
         sq: &SubqueryExpr,
         above: Above<'_>,
-    ) -> Result<Option<(Planned, Params)>, EngineError> {
+    ) -> Result<Option<(Planned, Params, bool)>, EngineError> {
         if sq.range_expr.is_some() || sq.step_expr.is_some() || sq.original_offset_expr.is_some() {
             return Err(EngineError::Unsupported(
                 "a subquery with a duration expression".into(),
@@ -1779,10 +1811,22 @@ impl Planner<'_> {
         let Some(grid) = subquery::grid(&window, step_ms, self.grid.lookback_ms)? else {
             return Ok(None);
         };
+        // What is inside a subquery that is answered block by block has been
+        // found fit for it with that subquery.
+        let blocks = self
+            .per_block
+            .or_else(|| PerBlock::new(sq, &window, self.delayed_name_removal));
+        let inside = blocks.map(|blocks| blocks.enter(window.window_ms, window.offset_ms));
         let outer = std::mem::replace(&mut self.grid, grid);
+        let around = std::mem::replace(&mut self.per_block, inside);
         let inner = self.expr(&sq.expr, above).await;
         self.grid = outer;
-        Ok(Some((inner?, window)))
+        let inside = std::mem::replace(&mut self.per_block, around);
+        let collects = inside.is_none_or(|blocks| blocks.collects);
+        if let Some(around) = &mut self.per_block {
+            around.collects = collects;
+        }
+        Ok(Some((inner?, window, !collects)))
     }
 
     /// A range selector as the whole of an instant query: upstream's
@@ -2094,7 +2138,7 @@ fn reject_unsupported_modifiers(vs: &VectorSelector) -> Result<(), EngineError> 
 /// What upstream's `evalCall` does to every argument before it reads it:
 /// `unwrapParenExpr`, then `unwrapStepInvariantExpr`. `rate((x[5m]))` is
 /// `rate(x[5m])`, and `timestamp((x))` reads a bare selector.
-fn unwrap_arg(mut arg: &Expr) -> &Expr {
+pub(crate) fn unwrap_arg(mut arg: &Expr) -> &Expr {
     loop {
         arg = match arg {
             Expr::Paren(p) => &p.expr,
@@ -2421,6 +2465,7 @@ mod tests {
             stages: 0,
             delayed_name_removal: true,
             no_step_subquery_interval: NO_STEP,
+            per_block: None,
         };
         planner.subquery(&sq, Above::default()).await.unwrap();
         assert_eq!(planner.grid, range);
@@ -2502,6 +2547,7 @@ mod tests {
                 stages: 0,
                 delayed_name_removal: true,
                 no_step_subquery_interval: NO_STEP,
+                per_block: None,
             };
             let inner = planner.subquery(sq, Above::default()).await.unwrap();
             let inner = inner.expect("the grid has steps").0.plan;

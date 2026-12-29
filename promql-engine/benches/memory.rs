@@ -151,6 +151,7 @@ fn memory(series: usize, samples: usize, scrape_ms: i64) -> Arc<dyn SeriesSource
 const SELECTOR: &str = "http_requests_total";
 const RATE: &str = "rate(http_requests_total[5m])";
 const SUBQUERY: &str = "max_over_time(rate(http_requests_total[5m])[1h:5m])";
+const SUBQUERY_COLLECTED: &str = "max_over_time((rate(http_requests_total[5m]) * 60)[1h:5m])";
 const TIMESTAMP: &str = "timestamp(http_requests_total)";
 const MIN: &str = "min_over_time(http_requests_total[5m])";
 
@@ -286,7 +287,7 @@ fn cases() -> Vec<Case> {
             range: days(90, 60 * MINUTE_MS),
             streamed: true,
         },
-        // Every inner step of every series is held until the last is in.
+        // The inner steps of one series at a time.
         Case {
             name: "streamed/30d_1000/one_row_x1/subquery_1h_5m_step_1h",
             query: SUBQUERY,
@@ -297,6 +298,14 @@ fn cases() -> Vec<Case> {
         Case {
             name: "streamed/30d_1000/chunk120_x8192/subquery_1h_5m_step_1h",
             query: SUBQUERY,
+            source: || Arc::new(Generated::streamed(long(Some(120), 8192))),
+            range: days(30, 60 * MINUTE_MS),
+            streamed: true,
+        },
+        // Every inner step of every series is held until the last is in.
+        Case {
+            name: "streamed/30d_1000/chunk120_x8192/subquery_collected_1h_5m_step_1h",
+            query: SUBQUERY_COLLECTED,
             source: || Arc::new(Generated::streamed(long(Some(120), 8192))),
             range: days(30, 60 * MINUTE_MS),
             streamed: true,

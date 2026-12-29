@@ -11,8 +11,8 @@ const RANGE: Bounds = Bounds {
 };
 
 /// `EvalSubquery` stands where a store's scan would, between two
-/// evaluations, each on its own grid. The physical plan brings the rows of
-/// all partitions into one before it.
+/// evaluations, each on its own grid. Each block of the store holds what its
+/// outer steps read, so the partitions stay apart all the way up.
 #[test]
 fn a_function_over_a_subquery() {
     let case = Case::new(RANGE, &[r#"x{pod="a"} 1+1x9"#, r#"x{pod="b"} 1+1x9"#])
@@ -27,6 +27,22 @@ fn a_function_over_a_subquery() {
     );
 }
 
+/// A comparison is not one of the inner expressions a block answers by itself.
+/// The physical plan brings the rows of all partitions into one.
+#[test]
+fn a_function_over_a_collected_subquery() {
+    let case = Case::new(RANGE, &[r#"x{pod="a"} 1+1x9"#, r#"x{pod="b"} 1+1x9"#])
+        .blocks(150_000)
+        .partitions(2);
+    let query = "max_over_time((x > 1)[10m:1m])";
+    assert_snapshot!(
+        "a_function_over_a_collected_subquery",
+        case.physical(query),
+        query
+    );
+}
+
+/// The selection reaches back over both ranges, and to both offsets.
 #[test]
 fn a_subquery_inside_a_subquery() {
     let case = Case::new(RANGE, &[r#"x{pod="a"} 0"#]);

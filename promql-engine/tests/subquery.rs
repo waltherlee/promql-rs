@@ -273,6 +273,24 @@ async fn a_block_answers_for_itself_what_all_blocks_answer_together() {
     }
 }
 
+/// A store that also sends the blocks before the first window end, as one
+/// that sends every block with a sample in the range does.
+#[derive(Debug)]
+struct Early(MemorySeriesSource);
+
+#[async_trait]
+impl SeriesSource for Early {
+    async fn select(
+        &self,
+        state: &dyn Session,
+        matchers: &[LabelMatcher],
+        mut hints: SelectHints,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        hints.start_ms -= 200_000;
+        self.0.select(state, matchers, hints).await
+    }
+}
+
 /// The type of `m` changes at 5m. `rate` drops it, so the two are one series
 /// from then on, as in Go Prometheus, and not two with the same labels. The
 /// store says so only when it is asked, after which it is not asked again.
@@ -286,23 +304,28 @@ async fn series_that_differ_only_in_the_type_are_one_without_it() {
     .map(|line| promql_parser::parse_series_desc(line).unwrap())
     .collect();
     let whole = || MemorySeriesSource::from_descriptions(&series, 30.0);
-    let cut = whole()
-        .blocks(NonZeroU64::new(70_000).unwrap())
-        .partitions(NonZeroUsize::new(3).unwrap());
-    for source in [whole(), cut] {
+    let cut = || {
+        whole()
+            .blocks(NonZeroU64::new(70_000).unwrap())
+            .partitions(NonZeroUsize::new(3).unwrap())
+    };
+    let sources: [Box<dyn SeriesSource>; 3] =
+        [Box::new(whole()), Box::new(cut()), Box::new(Early(cut()))];
+    for source in sources {
+        let source = source.as_ref();
         for query in [
             "count_over_time(rate(m[1m])[5m:1m])",
             "count_over_time(last_over_time(rate(m[1m] offset 30s)[1m:1m])[5m:1m])",
         ] {
-            let got = answer(&source, query, (300_000, 600_000, 100_000), false).await;
+            let got = answer(source, query, (300_000, 600_000, 100_000), false).await;
             let got = got.unwrap_or_else(|err| panic!("{query}: {err}"));
-            assert_eq!(paths(&source, query, false).await, (false, true), "{query}");
-            assert_eq!(paths(&source, query, true).await, (true, false), "{query}");
+            assert_eq!(paths(source, query, false).await, (false, true), "{query}");
+            assert_eq!(paths(source, query, true).await, (true, false), "{query}");
             let collected = query.replace("rate(m[1m])", "(rate(m[1m]) * 1)");
             let collected =
                 collected.replace("rate(m[1m] offset 30s)", "(rate(m[1m] offset 30s) * 1)");
             assert_ne!(query, collected);
-            let want = answer(&source, &collected, (300_000, 600_000, 100_000), false).await;
+            let want = answer(source, &collected, (300_000, 600_000, 100_000), false).await;
             assert_eq!(bits(&got), bits(&want.unwrap()), "{query}");
             assert_eq!(got.len(), 1, "{query}");
         }

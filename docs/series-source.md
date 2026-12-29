@@ -25,7 +25,7 @@ pub trait SeriesSource: Debug + Send + Sync {
 pub struct SelectHints {
     pub start_ms: i64,              // inclusive; binding, widened by the window
     pub end_ms: i64,                // inclusive; binding
-    pub window_ms: i64,             // what a step reads: lookback or [5m], + anchored/smoothed reach; binding at every block
+    pub window_ms: i64,             // what a step reads: lookback or [5m], + anchored/smoothed reach, + subquery ranges; binding at every block
     pub step_ms: Option<i64>,       // advisory query grid
     pub range_ms: Option<i64>,      // advisory range-selector window
     pub func: Option<String>,      // nearest function or aggregation above
@@ -60,8 +60,14 @@ The inclusive millisecond range is binding and already accounts for the window,
 `@ − offset`, widened back by the instant lookback or range window, to the last step's
 window end. This follows `getTimeRangesForSelector` in Prometheus
 `promql/engine.go` at 83962c35. `window_ms` tells the store how far back to reach
-at **every** block, without interpreting PromQL. Inside a subquery it can include
-the subquery's range, up to 2h, or all of it for a query with one window end.
+at **every** block, without interpreting PromQL.
+
+Inside a subquery the engine may have each block answer the outer steps alone.
+The first and the last window end are then those of the outer query, and
+`window_ms` includes the ranges of the subqueries: up to 2h of them, or all for a
+query with one window end. Every block repeats the inner steps in that part, so
+blocks much shorter than the ranges multiply the work, by about
+`1 + ranges / block`.
 
 The `anchored` and `smoothed` modifiers make a step read past its window:
 `anchored` one lookback before the window start, `smoothed` one lookback on
@@ -75,7 +81,9 @@ The remaining hints are advisory and may be ignored without changing results:
 
 - `step_ms` and `range_ms` may help choose aligned/downsampled data or prune
   chunks, but never license changing exact window semantics. Inside a subquery,
-  `step_ms` is the subquery's step.
+  `step_ms` is the subquery's step, and `start_ms + window_ms` need not be one of
+  its steps. Do not work out the windows from the hints there: a chunk between
+  two of them may be read.
 - `func` names the nearest function, not the entire expression. For example,
   `count_over_time` needs presence but `rate` needs values across its windows.
 - `grouping` carries the nearest `by` through label-keeping calls:

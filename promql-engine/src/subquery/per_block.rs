@@ -20,7 +20,9 @@ use datafusion::common::Result;
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr, PhysicalSortExpr};
+use datafusion::physical_expr::{
+    EquivalenceProperties, OrderingRequirements, PhysicalExpr, PhysicalSortExpr,
+};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -35,6 +37,7 @@ use crate::params::Params;
 use crate::plan::{duration_ms, unwrap_arg};
 use crate::range::Func;
 use crate::series::{Block, BLOCK_START};
+use crate::series_eval::exec::block_ordering;
 
 #[cfg(test)]
 mod tests;
@@ -53,9 +56,9 @@ pub(crate) const MAX_LEAD_MS: i64 = 2 * 60 * 60 * 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub(crate) struct Lead {
     pub(crate) ms: i64,
-    /// Only the first block has the lead: the one that starts no later than
-    /// this. Every step is then answered once, as [`EvalSubquery`] wants it
-    /// if it collects them after all.
+    /// Only the block that holds this time has the lead, and those before it
+    /// answer nothing. Every step is then answered once, as [`EvalSubquery`]
+    /// wants it if it collects them after all.
     ///
     /// [`EvalSubquery`]: super::eval::EvalSubquery
     pub(crate) first_block_ms: Option<i64>,
@@ -64,11 +67,17 @@ pub(crate) struct Lead {
 impl Lead {
     /// `block`, moved back to where its first step may be.
     pub(crate) fn widen(self, block: Block) -> Block {
-        if self
-            .first_block_ms
-            .is_some_and(|first| block.start_ms > first)
-        {
-            return block;
+        match self.first_block_ms {
+            Some(first) if block.start_ms > first => return block,
+            // A store may send blocks that end before the first outer window
+            // does. The lead of the next one covers their steps too.
+            Some(first) if block.end_ms <= first => {
+                return Block {
+                    start_ms: block.end_ms,
+                    ..block
+                }
+            }
+            _ => {}
         }
         Block {
             start_ms: block.start_ms.saturating_sub(self.ms),
@@ -244,8 +253,8 @@ impl Chain {
 }
 
 /// [`EvalSubquery`](super::eval::EvalSubquery) for an inner result with one
-/// row per series and block: gives each row an ID. Holds nothing and keeps the
-/// partitions.
+/// row per series and block: gives each row an ID. Holds no batch back and keeps
+/// the partitions.
 #[derive(Debug)]
 pub(crate) struct EvalSubqueryPerBlockExec {
     input: Arc<dyn ExecutionPlan>,
@@ -291,6 +300,9 @@ impl ExecutionPlan for EvalSubqueryPerBlockExec {
     }
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
+    }
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        vec![Some(block_ordering(&self.input.schema()))]
     }
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true]

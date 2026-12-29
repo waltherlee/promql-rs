@@ -128,6 +128,17 @@ fn only_the_first_block_has_the_lead_of_steps_that_are_collected() {
     assert_eq!(lead.widen(block(-2 * MIN)), block(-HOUR - 2 * MIN));
     assert_eq!(lead.widen(block(-MIN)), block(-HOUR - MIN));
     assert_eq!(lead.widen(block(0)), block(0));
+    // One that ends by then answers nothing: `[-1m, -1m)`.
+    let before = Block {
+        start_ms: -HOUR,
+        end_ms: -MIN,
+    };
+    let nothing = Block {
+        start_ms: -MIN,
+        end_ms: -MIN,
+    };
+    assert_eq!(lead.widen(before), nothing);
+    assert_eq!(RANGE.for_block(nothing).steps().count(), 0);
 
     // A selector keeps the type, and so does `rate` if removal is delayed.
     for (query, delayed) in [("x[1h:1m]", false), ("rate(x[5m])[1h:1m]", true)] {

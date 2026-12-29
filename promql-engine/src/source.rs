@@ -93,13 +93,19 @@ pub struct SelectHints {
     /// range starts a window before the first window end, so the blocks
     /// run from `start_ms + window_ms` to `end_ms`, and each reaches back
     /// by this much so that it answers its steps alone.
+    ///
+    /// Inside a subquery the steps that count can be those of the outer
+    /// query, and the window then includes the ranges of the subqueries.
     pub window_ms: i64,
     /// Step of the enclosing range query or subquery. The engine sends a
     /// nominal 1ms for an instant query; `None` when a caller names no step.
-    /// Read alignment must preserve exact window semantics.
+    /// Read alignment must preserve exact window semantics. Inside a subquery
+    /// `start_ms + window_ms` need not be one of its steps, so the steps cannot
+    /// be worked out from the hints.
     pub step_ms: Option<i64>,
     /// Window of a range selector such as `[5m]`; `None` for an instant
-    /// selector. A store may prune chunks per window.
+    /// selector. A store may prune chunks per window where it knows the
+    /// windows, which it does not inside a subquery: see `step_ms`.
     pub range_ms: Option<i64>,
     /// The nearest function or aggregation above the selector, by its
     /// PromQL name (`rate`, `sum`); `None` when there is none. This names

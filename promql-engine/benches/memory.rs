@@ -152,6 +152,7 @@ const SELECTOR: &str = "http_requests_total";
 const RATE: &str = "rate(http_requests_total[5m])";
 const SUBQUERY: &str = "max_over_time(rate(http_requests_total[5m])[1h:5m])";
 const SUBQUERY_COLLECTED: &str = "max_over_time((rate(http_requests_total[5m]) * 60)[1h:5m])";
+const SUBQUERY_DAY: &str = "max_over_time(rate(http_requests_total[5m])[1d:5m])";
 const TIMESTAMP: &str = "timestamp(http_requests_total)";
 const MIN: &str = "min_over_time(http_requests_total[5m])";
 
@@ -308,6 +309,14 @@ fn cases() -> Vec<Case> {
             query: SUBQUERY_COLLECTED,
             source: || Arc::new(Generated::streamed(long(Some(120), 8192))),
             range: days(30, 60 * MINUTE_MS),
+            streamed: true,
+        },
+        // One window end, so the range of the subquery has no limit.
+        Case {
+            name: "streamed/30d_1000/chunk120_x8192/subquery_1d_5m_one_step",
+            query: SUBQUERY_DAY,
+            source: || Arc::new(Generated::streamed(long(Some(120), 8192))),
+            range: RangeQuery::new(29 * DAY_MS, 29 * DAY_MS, MINUTE_MS),
             streamed: true,
         },
         Case {

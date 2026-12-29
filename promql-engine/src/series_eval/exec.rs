@@ -67,6 +67,13 @@ const INPUT_ROWS: usize = 8192;
 // Row caps alone cannot make one large raw row or EOF close cooperative.
 const WORK_UNITS: usize = 32_768;
 
+/// All rows of one block come before those of the next.
+pub(crate) fn block_ordering(schema: &Schema) -> OrderingRequirements {
+    let block = Column::new_with_schema(BLOCK_START, schema).expect("canonical");
+    let block = PhysicalSortExpr::new_default(Arc::new(block));
+    OrderingRequirements::from(LexOrdering::new([block]).expect("block ordering"))
+}
+
 /// Evaluates consecutive chunks independently in each source partition.
 /// IDs are raw-input dependencies only. Evaluation never advertises them as
 /// an output hash or claims group uniqueness from a source's opaque identity.
@@ -186,14 +193,7 @@ impl ExecutionPlan for SeriesEvalExec {
         Ok(TreeNodeRecursion::Continue)
     }
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
-        vec![Some(OrderingRequirements::from(
-            LexOrdering::new([BLOCK_START].map(|name| {
-                PhysicalSortExpr::new_default(Arc::new(
-                    Column::new_with_schema(name, &self.input.schema()).expect("canonical"),
-                ))
-            }))
-            .expect("block ordering"),
-        ))]
+        vec![Some(block_ordering(&self.input.schema()))]
     }
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]

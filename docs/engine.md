@@ -93,12 +93,16 @@ every block over the ranges of the subqueries around it too, as
 `getTimeRangesForSelector` adds them up. A block then holds everything its outer
 steps read. The evaluations inside also answer the inner steps before a block's
 start that those outer steps read (`Lead`), and leave one row per series and
-block. `EvalSubquery` only numbers those rows: nothing is held, and the
-partitions of the store stay apart. The blocks are cut over the outer steps, not
-the inner ones, which can end before the last outer step does.
+block. `EvalSubquery` only numbers those rows, and the partitions of the store
+stay apart. Memory no longer grows with the inner series: each partition holds
+one batch of inner rows and one of raw samples. For few series over a long range
+that can be more than collecting them would take. The blocks are cut over the
+outer steps, not the inner ones, which can end before the last outer step does.
 
-The inner steps near an edge are evaluated in both blocks. So that this stays
-less than twice the work with blocks of 2h, the ranges may add up to 2h at most.
+The inner steps near an edge are evaluated in both blocks, which costs CPU time
+even where the query gets faster by keeping its partitions. So that this is at
+most twice the work with blocks of 2h, the ranges may add up to 2h at most.
+Shorter blocks repeat more, and the planner does not know their length.
 A query with a single outer window end, such as an instant query, reads one
 block, and has no limit.
 
@@ -130,8 +134,9 @@ steps, as in Go Prometheus: 16 bytes a sample, and little else. It is reserved
 from the pool and never spilled. The unused capacity of a batch is given back
 before the batch is held. Blocks have their series in much the same order, so
 inner batches are released while the function over them builds its result, and
-one collected subquery around another needs little more memory than one. An aggregation returns slices of one allocation, which
-is released only after its last slice.
+one collected subquery around another needs little more memory than one. An
+aggregation returns slices of one allocation, which is released only after its
+last slice.
 
 The name of an inner series is kept up to the function over the subquery, even
 if nothing above reads it. With delayed name removal, `rate(a[5m])` and
